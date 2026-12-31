@@ -12,6 +12,7 @@ Usage::
     python -m moke.devices.helicam_exttqp_test --test puls --note ref_2f
     python -m moke.devices.helicam_exttqp_test --test start --trig both --note pem_on
     python -m moke.devices.helicam_exttqp_test --test start --trig ext --note pem_rtd0 --window 140 135
+    python -m moke.devices.helicam_exttqp_test --test delay
 
 Every acquisition's volume header is read with ``HeliCamC3.read_header()`` from the
 SDK raw buffer (register description ch. 3; ``LibHeLIC.CamDataHdr``): sync word 0xC000, Nframes,
@@ -48,6 +49,12 @@ instead of mode 9's wall-time / USB-overhead model.
     also the matched-SensTqp zero test from TODO task 1. Use --window to put
     the box where a PEM-on run found the beam (RTD=0 runs pick it off-beam).
 
+--test delay -- live view for tuning the chopper delay (phase):
+    ext-triggered 16-frame acquisitions (short, so the chopper slip does not
+    bias the result) in a loop, plotting the odd - even frame difference
+    summed over the image. Turn the chopper phase to maximize it; close the
+    window to stop. Saves nothing.
+
 All acquisitions of every config are kept as frame means
 (``<config>_acq_means.npy``, (n_acq, H, W, 2) float32, raw counts), plus the
 first raw volume and first raw header of each config. Always restores
@@ -71,9 +78,8 @@ from moke.devices.helicam_test import (
 _log = logging.getLogger(__name__)
 
 SYNCWORD = 0xC000
-SENS_NAV_M2, N_FRAMES = 255, 32
+SENS_NAV_M2, N_FRAMES = 37, 32
 NC = 2 * SENS_NAV_M2 + 2
-
 
 # ----------------------------------------------------------------------
 # Header (encoder read format)
@@ -211,6 +217,22 @@ def _config_summary(label, rows, settings, f_pem_hz=None):
     return s
 
 
+def _plot_frames(out_dir: str, label: str, offset, win) -> None:
+    """|z| of frames 2-5 and N-6..N-3 (0-based) of the first acquisition, full image, one color scale."""
+    vol = np.load(os.path.join(out_dir, f"{label}_raw0.npy")) - offset
+    amp = np.hypot(vol[..., 0], vol[..., 1])
+    n = len(amp)
+    frames = [2, 3, 4, 5, n - 6, n - 5, n - 4, n - 3]
+    vmax = amp[frames][:, win[0], win[1]].max()
+    fig, axes = plt.subplots(2, 4, figsize=(13, 7), layout="constrained")
+    for ax, k in zip(axes.flat, frames):
+        im = ax.imshow(amp[k], cmap="magma", vmin=0, vmax=vmax)
+        ax.set_title(f"Frame {k}")
+    fig.colorbar(im, ax=axes, label="|z| [counts]")
+    fig.suptitle(f"{label}: single frames, acquisition 0")
+    fig.savefig(os.path.join(out_dir, f"{label}_frames.png"))
+
+
 def _restore(cam: HeliCamC3, fd_int: float):
     # Never leave the camera on ExtTqp / external trigger -- every later mode
     # would stall (or silently run off the PEM) without knowing why.
@@ -329,10 +351,43 @@ def run_test(cam: HeliCamC3, out_dir: str, test: str, f_pem_hz: float, n_acq: in
         fig.suptitle(f"ExtTqp {test} test [{note}] -- f_PEM={f_pem_hz / 1e3:.3f} kHz, "
                      f"SensTqp int {int_sens_tqp} / ext {ext_sens_tqp}")
         fig.savefig(os.path.join(out_dir, f"exttqp_{test}_summary.png"))
+        for label in z:
+            _plot_frames(out_dir, label, offset, win)
 
     save_table(out_dir, "acquisitions", [{k: v for k, v in r.items() if k != "ztags"} for r in rows_all])
     save_json(out_dir, f"exttqp_{test}_summary", summary)
     plt.show()
+
+
+def tune_delay(cam: HeliCamC3, ext_sens_tqp: int, ext_tqp_puls: int) -> None:
+    """Live |odd - even| frame difference vs acquisition, until the plot window is closed."""
+    common = {"SensNFrames": 16, "SensNavM2": SENS_NAV_M2, "BSEnable": 1, "CalDur1Cyc": 1,
+              "DdsGain": 2, "EnTrigOnPos": 0}
+    try:
+        # Internal clock first, as in run_test: going straight to ExtTqp after open() timed out (-116).
+        cam.set_internal_demod(F_SENSOR_HZ / (8 * (ext_sens_tqp + 30)))
+        cam.set_measurement_mode("rawIQ", **common, TrigFreeExtN=1)
+        cam.set_external_demod(ext_sens_tqp, both_channels=bool(ext_tqp_puls))
+        cam.set_measurement_mode("rawIQ", **common, TrigFreeExtN=0)
+        fig, ax = plt.subplots()
+        line, = ax.plot([], [], "o-")
+        ax.set_xlabel("acquisition")
+        ax.set_ylabel("|odd - even|, summed over image [counts]")
+        y = []
+        plt.show(block=False)
+        while plt.fignum_exists(fig.number):
+            data = cam._acquire()
+            if data is not None:
+                vol = cam.crop_unphysical(data).view(np.int16)
+                diff = vol[1::2].mean(axis=0) - vol[::2].mean(axis=0)
+                y.append(np.hypot(*diff.sum(axis=(0, 1))))
+                line.set_data(range(len(y)), y)
+                ax.relim()
+                ax.autoscale_view()
+                ax.set_title(f"on - off: {100 * y[-1] / max(y):.1f} % of best so far")
+            plt.pause(0.01)
+    finally:
+        _restore(cam, F_SENSOR_HZ / (8 * (ext_sens_tqp + 30)))
 
 
 # ----------------------------------------------------------------------
@@ -341,7 +396,7 @@ def run_test(cam: HeliCamC3, out_dir: str, test: str, f_pem_hz: float, n_acq: in
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--test", choices=["header", "puls", "start"], required=True)
+    parser.add_argument("--test", choices=["header", "puls", "start", "delay"], required=True)
     parser.add_argument("--f-pem-hz", type=float, default=50021.3,
                         help="PEM 1f frequency (default: %(default)s, scoped 2026-11-20)")
     parser.add_argument("--n-acq", type=int, default=None,
@@ -365,6 +420,11 @@ def main():
 
     n_acq = args.n_acq or (20 if args.test == "start" else 6)
     int_sens_tqp = args.ext_sens_tqp if args.int_sens_tqp is None else args.int_sens_tqp
+
+    if args.test == "delay":
+        with HeliCamC3(args.sys_id) as cam:
+            tune_delay(cam, args.ext_sens_tqp, args.ext_tqp_puls)
+        return
 
     out_dir = make_test_dir()
     add_file_logging(out_dir)
